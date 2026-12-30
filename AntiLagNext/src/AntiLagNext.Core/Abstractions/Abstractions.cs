@@ -146,22 +146,22 @@ public interface IBackupService
     /// <summary>Каталог хранения бэкапов.</summary>
     string BackupDirectory { get; }
 
-    /// <summary>Начать новую сессию бэкапа (в памяти), вернуть идентификатор.</summary>
+    /// <summary>Начать сессию и сохранить пустую запись на диск до любых системных изменений.</summary>
     Guid BeginSession(string operationName, string? activeSchemeGuidBefore);
 
-    /// <summary>Добавить в сессию снимок значения реестра (вызывается до изменения значения).</summary>
+    /// <summary>Добавить и атомарно сохранить снимок реестра до изменения значения.</summary>
     void SnapshotRegistryValue(Guid sessionId, RegistryBackupEntry entry);
 
-    /// <summary>Добавить в сессию снимок значения power-plan.</summary>
+    /// <summary>Добавить и атомарно сохранить снимок power-plan до изменения значения.</summary>
     void SnapshotPowerValue(Guid sessionId, PowerBackupEntry entry);
 
-    /// <summary>Добавить в сессию снимок Start type службы Windows.</summary>
+    /// <summary>Добавить и атомарно сохранить снимок службы до изменения Start type.</summary>
     void SnapshotService(Guid sessionId, ServiceBackupEntry entry);
 
     /// <summary>Зафиксировать статус точки восстановления в сессии.</summary>
     void SetRestorePointStatus(Guid sessionId, bool created, string? error);
 
-    /// <summary>Сохранить сессию в JSON-файл на диск.</summary>
+    /// <summary>Завершить уже сохраняемую на диск сессию и выполнить финальную запись.</summary>
     OperationResult<BackupRecord> CommitSession(Guid sessionId);
 
     /// <summary>Загрузить самый свежий бэкап.</summary>

@@ -11,10 +11,10 @@ namespace AntiLagNext.Infrastructure.Safety;
 /// ДО изменения, сохраняет их в JSON и умеет восстанавливать.
 ///
 /// Архитектура сессий:
-/// - <see cref="BeginSession"/> создаёт запись в памяти, возвращает GUID.
-/// - Сервисы оптимизации перед изменением вызывают SnapshotRegistryValue/SnapshotPowerValue.
-/// - <see cref="CommitSession"/> сохраняет запись в JSON на диск (атомарно).
-/// - <see cref="RestoreAsync"/> восстанавливает значения.
+/// - <see cref="BeginSession"/> сохраняет пустую запись сессии на диск до начала изменений.
+/// - Каждый Snapshot* атомарно сохраняет новое исходное значение до возврата вызывающему коду.
+/// - <see cref="CommitSession"/> завершает сессию; снимки уже находятся на диске.
+/// - <see cref="RestoreAsync"/> восстанавливает значения даже после аварийного завершения процесса.
 /// </summary>
 public sealed class BackupService : IBackupService
 {
@@ -34,6 +34,15 @@ public sealed class BackupService : IBackupService
         lock (_lock)
         {
             _sessions[id] = record;
+            try
+            {
+                PersistSession(id, record);
+            }
+            catch
+            {
+                _sessions.Remove(id);
+                throw;
+            }
         }
         return id;
     }
@@ -42,8 +51,11 @@ public sealed class BackupService : IBackupService
     {
         lock (_lock)
         {
-            if (_sessions.TryGetValue(sessionId, out var record))
-                record.RegistryEntries.Add(entry);
+            if (!_sessions.TryGetValue(sessionId, out var record))
+                throw new InvalidOperationException("Backup session not found: " + sessionId);
+
+            record.RegistryEntries.Add(entry);
+            PersistSession(sessionId, record);
         }
     }
 
@@ -58,12 +70,11 @@ public sealed class BackupService : IBackupService
         var kind = RegistryValueKind.Unknown;
         bool missing = true;
 
-        try
+        using (var key = root.OpenSubKey(keyPath, writable: false))
         {
-            using var key = root.OpenSubKey(keyPath, writable: false);
             if (key != null)
             {
-                // GetValueKind throws if the name does not exist — never call it blindly.
+                // A failed registry read must abort the apply; it must not be recorded as "missing".
                 value = key.GetValue(valueName, null);
                 if (value != null)
                 {
@@ -72,13 +83,6 @@ public sealed class BackupService : IBackupService
                     catch { kind = InferKind(value); }
                 }
             }
-        }
-        catch
-        {
-            // Treat as missing — apply path will create the key/value.
-            value = null;
-            missing = true;
-            kind = RegistryValueKind.Unknown;
         }
 
         var entry = new RegistryBackupEntry
@@ -110,7 +114,7 @@ public sealed class BackupService : IBackupService
         "HKEY_CLASSES_ROOT" => "HKCR",
         "HKEY_USERS" => "HKU",
         "HKEY_CURRENT_CONFIG" => "HKCC",
-        _ => "HKLM"
+        _ => throw new ArgumentException("Unsupported registry hive: " + root.Name, nameof(root))
     };
 
     private static string? SerializeRegistryValue(object? value, RegistryValueKind kind) => value switch
@@ -128,8 +132,11 @@ public sealed class BackupService : IBackupService
     {
         lock (_lock)
         {
-            if (_sessions.TryGetValue(sessionId, out var record))
-                record.PowerEntries.Add(entry);
+            if (!_sessions.TryGetValue(sessionId, out var record))
+                throw new InvalidOperationException("Backup session not found: " + sessionId);
+
+            record.PowerEntries.Add(entry);
+            PersistSession(sessionId, record);
         }
     }
 
@@ -137,8 +144,11 @@ public sealed class BackupService : IBackupService
     {
         lock (_lock)
         {
-            if (_sessions.TryGetValue(sessionId, out var record))
-                record.ServiceEntries.Add(entry);
+            if (!_sessions.TryGetValue(sessionId, out var record))
+                throw new InvalidOperationException("Backup session not found: " + sessionId);
+
+            record.ServiceEntries.Add(entry);
+            PersistSession(sessionId, record);
         }
     }
 
@@ -146,11 +156,12 @@ public sealed class BackupService : IBackupService
     {
         lock (_lock)
         {
-            if (_sessions.TryGetValue(sessionId, out var record))
-            {
-                record.SystemRestorePointCreated = created;
-                record.SystemRestorePointError = error;
-            }
+            if (!_sessions.TryGetValue(sessionId, out var record))
+                throw new InvalidOperationException("Backup session not found: " + sessionId);
+
+            record.SystemRestorePointCreated = created;
+            record.SystemRestorePointError = error;
+            PersistSession(sessionId, record);
         }
     }
 
@@ -163,10 +174,9 @@ public sealed class BackupService : IBackupService
 
             try
             {
-                Directory.CreateDirectory(BackupDirectory);
-                string fileName = $"backup_{record.CreatedUtc:yyyyMMdd_HHmmss}_{sessionId.ToString().Substring(0, 8)}.json";
-                string path = Path.Combine(BackupDirectory, fileName);
-                JsonStorage.Save(path, record);
+                string path = GetBackupPath(sessionId, record);
+                string fileName = Path.GetFileName(path);
+                PersistSession(sessionId, record);
                 _sessions.Remove(sessionId);
                 PruneOldBackups();
                 return OperationResult<BackupRecord>.Ok(record, $"Backup saved: {fileName}");
@@ -176,6 +186,21 @@ public sealed class BackupService : IBackupService
                 return OperationResult<BackupRecord>.Fail("Could not save backup.", detail: ex.Message, ex: ex);
             }
         }
+    }
+
+    private string GetBackupPath(Guid sessionId, BackupRecord record)
+    {
+        string fileName = $"backup_{record.CreatedUtc:yyyyMMdd_HHmmss}_{sessionId.ToString().Substring(0, 8)}.json";
+        return Path.Combine(BackupDirectory, fileName);
+    }
+
+    /// <summary>
+    /// Atomically persist the current session snapshot. Caller must hold _lock.
+    /// </summary>
+    private void PersistSession(Guid sessionId, BackupRecord record)
+    {
+        Directory.CreateDirectory(BackupDirectory);
+        JsonStorage.Save(GetBackupPath(sessionId, record), record);
     }
 
     public OperationResult<BackupRecord> LoadLatest()

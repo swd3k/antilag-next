@@ -213,38 +213,31 @@ public sealed class NetworkQosPlugin : BuiltInPluginBase
     private void SnapshotIfSession(Guid sessionId, string keyPath, string valueName)
     {
         if (_backup == null || sessionId == Guid.Empty)
-            return;
+            throw new InvalidOperationException("A valid backup session is required before MMCSS changes.");
 
-        try
+        using var key = Registry.LocalMachine.OpenSubKey(keyPath, writable: false);
+        var existing = key?.GetValue(valueName);
+        var kind = existing == null
+            ? RegistryValueKind.DWord
+            : key!.GetValueKind(valueName);
+
+        string? serialized = existing switch
         {
-            using var key = Registry.LocalMachine.OpenSubKey(keyPath, writable: false);
-            var existing = key?.GetValue(valueName);
-            var kind = existing == null
-                ? RegistryValueKind.DWord
-                : key!.GetValueKind(valueName);
+            null => null,
+            int i => i.ToString(),
+            string s => s,
+            _ => existing.ToString()
+        };
 
-            string? serialized = existing switch
-            {
-                null => null,
-                int i => i.ToString(),
-                string s => s,
-                _ => existing.ToString()
-            };
-
-            _backup.SnapshotRegistryValue(sessionId, new RegistryBackupEntry
-            {
-                Hive = "HKLM",
-                KeyPath = keyPath,
-                ValueName = valueName,
-                ValueKind = (int)kind,
-                SerializedValue = serialized,
-                WasMissing = existing == null
-            });
-        }
-        catch
+        _backup.SnapshotRegistryValue(sessionId, new RegistryBackupEntry
         {
-            /* best-effort snapshot — apply still proceeds */
-        }
+            Hive = "HKLM",
+            KeyPath = keyPath,
+            ValueName = valueName,
+            ValueKind = (int)kind,
+            SerializedValue = serialized,
+            WasMissing = existing == null
+        });
     }
 }
 
@@ -518,23 +511,21 @@ public sealed class RegistryTweaksPlugin : BuiltInPluginBase
 
     private void Snapshot(Guid sessionId, string keyPath, string valueName)
     {
-        if (_backup == null || sessionId == Guid.Empty) return;
-        try
+        if (_backup == null || sessionId == Guid.Empty)
+            throw new InvalidOperationException("A valid backup session is required before registry plugin changes.");
+
+        using var key = Registry.LocalMachine.OpenSubKey(keyPath, false);
+        var existing = key?.GetValue(valueName);
+        var kind = existing == null ? RegistryValueKind.DWord : key!.GetValueKind(valueName);
+        _backup.SnapshotRegistryValue(sessionId, new RegistryBackupEntry
         {
-            using var key = Registry.LocalMachine.OpenSubKey(keyPath, false);
-            var existing = key?.GetValue(valueName);
-            var kind = existing == null ? RegistryValueKind.DWord : key!.GetValueKind(valueName);
-            _backup.SnapshotRegistryValue(sessionId, new RegistryBackupEntry
-            {
-                Hive = "HKLM",
-                KeyPath = keyPath,
-                ValueName = valueName,
-                ValueKind = (int)kind,
-                SerializedValue = existing?.ToString(),
-                WasMissing = existing == null
-            });
-        }
-        catch { /* best-effort */ }
+            Hive = "HKLM",
+            KeyPath = keyPath,
+            ValueName = valueName,
+            ValueKind = (int)kind,
+            SerializedValue = existing?.ToString(),
+            WasMissing = existing == null
+        });
     }
 }
 

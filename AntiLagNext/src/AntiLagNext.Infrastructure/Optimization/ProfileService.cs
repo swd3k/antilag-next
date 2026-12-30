@@ -75,6 +75,10 @@ public sealed class ProfileService : IProfileService
     {
         if (profile == null)
             return OperationResult.Fail("Profile is not set.");
+        if (ApplySessionGuard.HasIncompleteApply())
+            return OperationResult.Fail(
+                "A previous apply still needs recovery. Run Reset all before applying another profile.",
+                code: "recovery_pending");
 
         var messages = new List<string>();
         var errors = new List<string>();
@@ -97,14 +101,16 @@ public sealed class ProfileService : IProfileService
             return OperationResult.Fail("Could not prepare safety backup.", detail: before.Detail ?? before.Message);
 
         Guid sessionId = before.Value;
-        ApplySessionGuard.MarkBegin(sessionId, $"Activate profile '{profile.Name}'");
-
-        // Привязка сессии к менеджерам, умеющим snapshot
-        if (_gameMode is GameModeManager gmm) gmm.BindBackupSession(sessionId);
-        if (_gpu is GpuManager gpuMgr) gpuMgr.BindBackupSession(sessionId);
 
         try
         {
+            // The marker and the empty session backup must both be durable before any mutation.
+            ApplySessionGuard.MarkBegin(sessionId, $"Activate profile '{profile.Name}'");
+
+            // Привязка сессии к менеджерам, умеющим snapshot
+            if (_gameMode is GameModeManager gmm) gmm.BindBackupSession(sessionId);
+            if (_gpu is GpuManager gpuMgr) gpuMgr.BindBackupSession(sessionId);
+
             // 2. Power scheme
             if (profile.EnablePowerScheme)
             {
@@ -284,7 +290,8 @@ public sealed class ProfileService : IProfileService
 
             // 9. Commit backup
             var commit = _safety.CommitChanges(sessionId);
-            if (!commit.Success) errors.Add(commit.Message);
+            if (!commit.Success)
+                errors.Add(commit.Message);
 
             // 9b. What-changed summary (only pieces that actually succeeded)
             var appliedFlags = new OptimizationProfile
@@ -311,16 +318,18 @@ public sealed class ProfileService : IProfileService
             // 10. ActiveState only on full success — partial apply must not claim "active"
             if (errors.Count == 0)
             {
-                ApplySessionGuard.MarkComplete();
                 // Store stable UI id (gaming/office/max) so UI can localize the name
                 ActiveStateStore.MarkActive(OptimizationProfile.UiId(profile.Kind));
+                if (commit.Success)
+                    ApplySessionGuard.MarkComplete();
                 return OperationResult.Ok(
                     $"Profile '{profile.Name}' applied. " + string.Join(" ", messages));
             }
 
-            // Partial: still clear incomplete flag (state is known; user can Reset)
-            ApplySessionGuard.MarkComplete();
+            // Clear the marker only if the partial result was durably committed.
             ActiveStateStore.MarkInactive();
+            if (commit.Success)
+                ApplySessionGuard.MarkComplete();
             return OperationResult.Fail(
                 $"Profile '{profile.Name}' applied partially.",
                 detail: string.Join("; ", errors) + " | " + string.Join(" ", messages),
@@ -337,19 +346,18 @@ public sealed class ProfileService : IProfileService
 
     private void SnapshotPower(Guid sessionId, Guid scheme, Guid sub, Guid setting, bool isAc)
     {
-        try
+        var read = _power.ReadValue(scheme, sub, setting, isAc);
+        if (!read.Success)
+            throw new InvalidOperationException(
+                $"Could not snapshot power setting {scheme}/{sub}/{setting} (AC={isAc}): {read.Message}");
+
+        _backup.SnapshotPowerValue(sessionId, new PowerBackupEntry
         {
-            var read = _power.ReadValue(scheme, sub, setting, isAc);
-            if (!read.Success) return;
-            _backup.SnapshotPowerValue(sessionId, new PowerBackupEntry
-            {
-                SchemeGuid = scheme.ToString(),
-                SubGroupGuid = sub.ToString(),
-                SettingGuid = setting.ToString(),
-                IsAc = isAc,
-                OriginalValue = read.Value
-            });
-        }
-        catch { /* best-effort snapshot */ }
+            SchemeGuid = scheme.ToString(),
+            SubGroupGuid = sub.ToString(),
+            SettingGuid = setting.ToString(),
+            IsAc = isAc,
+            OriginalValue = read.Value
+        });
     }
 }

@@ -27,7 +27,8 @@ Work in progress after the last tagged/versioned section. Move bullets here firs
 - *(none yet)*
 
 ### Fixed
-- *(none yet)*
+- Apply-session backups are now atomically persisted before each registry, power-plan, or service mutation; crash recovery can restore snapshots even if the process terminates before the final commit.
+- Failed snapshots now stop the corresponding system mutation, and the incomplete-apply marker is retained until a full rollback succeeds.
 
 ### Changed
 - *(none yet)*

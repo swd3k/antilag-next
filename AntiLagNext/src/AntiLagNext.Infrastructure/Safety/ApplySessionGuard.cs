@@ -20,22 +20,16 @@ public static class ApplySessionGuard
 
     public static void MarkBegin(Guid sessionId, string operationName)
     {
-        try
+        AppPaths.EnsureDirectories();
+        var marker = new IncompleteMarker
         {
-            AppPaths.EnsureDirectories();
-            var marker = new IncompleteMarker
-            {
-                SessionId = sessionId,
-                OperationName = operationName,
-                StartedUtc = DateTime.UtcNow
-            };
-            File.WriteAllText(AppPaths.IncompleteApplyFile,
-                JsonSerializer.Serialize(marker, new JsonSerializerOptions { WriteIndented = true }));
-        }
-        catch
-        {
-            /* best-effort */
-        }
+            SessionId = sessionId,
+            OperationName = operationName,
+            StartedUtc = DateTime.UtcNow
+        };
+
+        // Atomic and fail-closed: no system changes may start without a durable recovery marker.
+        JsonStorage.Save(AppPaths.IncompleteApplyFile, marker);
     }
 
     public static void MarkComplete()
@@ -68,12 +62,14 @@ public static class ApplySessionGuard
             Guid? sessionId = TryReadSessionId();
             if (sessionId is not Guid sid || sid == Guid.Empty)
             {
-                MarkComplete();
-                return OperationResult.Fail("Crash recovery: incomplete marker invalid — skipped registry restore.");
+                // Keep the marker: clearing it would hide an unresolved partial system mutation.
+                return OperationResult.Fail("Crash recovery: incomplete marker invalid — manual reset is required.");
             }
 
             var reset = await safety.ResetAllAsync(cancellationToken, sid).ConfigureAwait(false);
-            MarkComplete();
+            if (reset.Success)
+                MarkComplete();
+
             return reset.Success
                 ? OperationResult.Ok("Crash recovery: incomplete apply rolled back. " + reset.Message)
                 : OperationResult.Fail("Crash recovery failed: " + reset.Message, detail: reset.Detail);

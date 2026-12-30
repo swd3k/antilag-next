@@ -93,16 +93,8 @@ public sealed class RegistryTweakEngine
         object regValue = CoerceValue(def.DesiredValue, def.ValueKind);
         var kind = (RegistryValueKind)def.ValueKind;
 
-        try
-        {
-            SnapshotBefore(sessionId, root, def.Hive, def.KeyPath, def.ValueName);
-        }
-        catch (Exception ex)
-        {
-            // Snapshot is best-effort — never block apply (was: GetValueKind on missing name).
-            System.Diagnostics.Trace.TraceWarning(
-                "Snapshot skipped for {0}\\{1}: {2}", def.KeyPath, def.ValueName, ex.Message);
-        }
+        // Never mutate a catalog key when its pre-change state could not be persisted.
+        SnapshotBefore(sessionId, root, def.Hive, def.KeyPath, def.ValueName);
 
         try
         {
@@ -161,7 +153,8 @@ public sealed class RegistryTweakEngine
 
     private void SnapshotBefore(Guid sessionId, RegistryKey root, string hive, string keyPath, string valueName)
     {
-        if (sessionId == Guid.Empty) return;
+        if (sessionId == Guid.Empty)
+            throw new InvalidOperationException("A valid backup session is required before registry changes.");
 
         if (_backup is BackupService bs)
         {
@@ -169,31 +162,24 @@ public sealed class RegistryTweakEngine
             return;
         }
 
-        try
+        using var key = root.OpenSubKey(keyPath, writable: false);
+        object? existing = key?.GetValue(valueName, null);
+        var kind = RegistryValueKind.Unknown;
+        if (existing != null && key != null)
         {
-            using var key = root.OpenSubKey(keyPath, writable: false);
-            object? existing = key?.GetValue(valueName, null);
-            var kind = RegistryValueKind.Unknown;
-            if (existing != null && key != null)
-            {
-                try { kind = key.GetValueKind(valueName); }
-                catch { kind = RegistryValueKind.DWord; }
-            }
+            try { kind = key.GetValueKind(valueName); }
+            catch { kind = RegistryValueKind.DWord; }
+        }
 
-            _backup.SnapshotRegistryValue(sessionId, new RegistryBackupEntry
-            {
-                Hive = hive,
-                KeyPath = keyPath,
-                ValueName = valueName,
-                ValueKind = (int)kind,
-                SerializedValue = existing?.ToString(),
-                WasMissing = existing == null
-            });
-        }
-        catch
+        _backup.SnapshotRegistryValue(sessionId, new RegistryBackupEntry
         {
-            /* best-effort snapshot */
-        }
+            Hive = hive,
+            KeyPath = keyPath,
+            ValueName = valueName,
+            ValueKind = (int)kind,
+            SerializedValue = existing?.ToString(),
+            WasMissing = existing == null
+        });
     }
 
     internal static RegistryKey? ResolveHive(string hive) => hive switch
